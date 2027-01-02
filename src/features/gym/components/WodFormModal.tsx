@@ -21,21 +21,20 @@ import {
   type WodPreset,
 } from '@/shared/constants/wods'
 import type { WodMovement, WodRow, WodScoring } from '@/shared/types/database.types'
-import { useCreateWodWorkout, useResolveWod, wodsQuery } from '../api/wod-api'
+import { wodResultOf, type WorkoutWithSets } from '../api/gym-api'
+import { useResolveWod, useSaveWodWorkout, wodsQuery } from '../api/wod-api'
+import {
+  newId,
+  useDraftKey,
+  useDraftStore,
+  type DraftMovement,
+  type WodDraft,
+} from '../store/draft-store'
 
 const SCORING_OPTIONS = (Object.keys(SCORING_LABEL) as WodScoring[]).map((v) => ({
   value: v,
   label: SCORING_LABEL[v],
 }))
-
-let uidCounter = 0
-const uid = () => `m${++uidCounter}`
-
-interface DraftMovement {
-  uid: string
-  name: string
-  reps: string
-}
 
 /**
  * A definicao escolhida, venha ela do catalogo, do banco ou do formulario de
@@ -71,32 +70,66 @@ const fromRow = (w: WodRow): Chosen => ({
   isBenchmark: w.is_benchmark,
 })
 
+const str = (v: number | null | undefined) => (v === null || v === undefined ? '' : String(v))
+
+/** Formulario em branco, ou preenchido com o WOD gravado. */
+function initialDraft(w: WorkoutWithSets | null): WodDraft {
+  const result = w ? wodResultOf(w) : null
+  const sec = result?.duration_sec ?? null
+  return {
+    workoutId: w?.id ?? newId(),
+    date: w?.workout_date ?? todayKey(),
+    // Cindy sai selecionada: e o benchmark mais comum e evita abrir num estado vazio.
+    pickedName: result?.wods?.name ?? w?.split ?? WOD_PRESETS[0].name,
+    custom: false,
+    customName: '',
+    customScoring: 'amrap',
+    customCap: '',
+    movements: [{ uid: newId(), name: '', reps: '' }],
+    rounds: str(result?.rounds),
+    extraReps: str(result?.extra_reps),
+    timeMin: sec === null ? '' : String(Math.floor(sec / 60)),
+    timeSec: sec === null ? '' : String(sec % 60),
+    scaled: result?.scaled ?? false,
+    rpe: str(w?.rpe),
+    note: w?.note ?? '',
+  }
+}
+
 export function WodFormModal({
   open,
   onOpenChange,
+  editing = null,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** WOD a editar. Sem ele, o modal registra um novo. */
+  editing?: WorkoutWithSets | null
 }) {
-  const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [confirmExit, setConfirmExit] = useState(false)
+  const [confirm, setConfirm] = useState<'exit' | 'discard' | null>(null)
+  const clearDraft = useDraftStore((s) => s.clear)
+  const draftKey = useDraftKey()(editing?.id)
 
+  /**
+   * So o save em andamento segura o fechamento. Fechar com o formulario
+   * preenchido nao perde nada: o rascunho fica guardado e volta na proxima
+   * abertura.
+   */
   const interceptClose = () => {
-    if (!dirty && !saving) return true
-    setConfirmExit(true)
+    if (!saving) return true
+    setConfirm('exit')
     return false
   }
 
   const close = () => {
-    setDirty(false)
     setSaving(false)
     onOpenChange(false)
   }
 
-  /* "Cancelar" tambem passa pelo aviso — ele fica encostado em "Salvar WOD". */
-  const requestClose = () => {
-    if (interceptClose()) close()
+  const discard = () => {
+    clearDraft(draftKey)
+    close()
   }
 
   return (
@@ -107,16 +140,19 @@ export function WodFormModal({
         interceptClose={interceptClose}
         busy={saving}
         busyLabel="Salvando WOD"
-        title="Registrar WOD"
+        title={editing ? 'Editar WOD' : 'Registrar WOD'}
         description="CrossFit. O hábito 'Treino' do dia marca sozinho, igual à musculação."
         className="md:max-w-2xl"
         footer={null}
       >
         {open && (
           <WodForm
-            onDone={close}
-            onCancel={requestClose}
-            onDirtyChange={setDirty}
+            key={draftKey}
+            draftKey={draftKey}
+            editing={editing}
+            onDone={discard}
+            onCancel={close}
+            onDiscard={() => setConfirm('discard')}
             onSavingChange={setSaving}
             saving={saving}
           />
@@ -124,60 +160,127 @@ export function WodFormModal({
       </Modal>
 
       <ConfirmDialog
-        open={confirmExit}
-        onOpenChange={setConfirmExit}
-        title={saving ? 'Sair durante o salvamento?' : 'Sair sem salvar?'}
-        description={
-          saving
-            ? 'O WOD ainda está sendo gravado. Se sair agora, ele pode não ser salvo por inteiro.'
-            : 'O resultado que você digitou será perdido. Nada foi gravado ainda.'
-        }
+        open={confirm === 'exit'}
+        onOpenChange={(next) => !next && setConfirm(null)}
+        title="Sair durante o salvamento?"
+        description="O WOD ainda está sendo gravado. Se algo falhar, o rascunho continua guardado neste aparelho."
         confirmLabel="Sair mesmo assim"
         cancelLabel="Continuar aqui"
         onConfirm={close}
+      />
+
+      <ConfirmDialog
+        open={confirm === 'discard'}
+        onOpenChange={(next) => !next && setConfirm(null)}
+        title="Descartar rascunho?"
+        description={
+          editing
+            ? 'As mudanças não salvas serão perdidas. O registro volta ao que estava gravado.'
+            : 'O resultado que você digitou será perdido. Nada foi gravado ainda.'
+        }
+        confirmLabel="Descartar"
+        cancelLabel="Continuar aqui"
+        onConfirm={discard}
       />
     </>
   )
 }
 
 interface WodFormProps {
+  draftKey: string
+  editing: WorkoutWithSets | null
+  /** Salvou: apaga o rascunho e fecha. */
   onDone: () => void
-  /** Cancelar passa pelo aviso; onDone fecha direto (usado no sucesso). */
   onCancel: () => void
-  onDirtyChange: (dirty: boolean) => void
+  onDiscard: () => void
   onSavingChange: (saving: boolean) => void
   saving: boolean
 }
 
-function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: WodFormProps) {
+function WodForm({
+  draftKey,
+  editing,
+  onDone,
+  onCancel,
+  onDiscard,
+  onSavingChange,
+  saving,
+}: WodFormProps) {
   const { data: savedWods = [] } = useQuery(wodsQuery())
   const resolveWod = useResolveWod()
-  const create = useCreateWodWorkout()
+  const save = useSaveWodWorkout()
 
-  const [date, setDate] = useState<DayKey>(todayKey())
-  // Cindy sai selecionada: e o benchmark mais comum e evita abrir num estado vazio.
-  const [pickedName, setPickedName] = useState<string>(WOD_PRESETS[0].name)
-  const [custom, setCustom] = useState(false)
+  const hasDraft = useDraftStore((s) => draftKey in s.wod)
+  const saveDraft = useDraftStore((s) => s.saveWod)
+
+  const [initial] = useState<WodDraft>(
+    () => useDraftStore.getState().wod[draftKey] ?? initialDraft(editing),
+  )
+  const { workoutId } = initial
+  const [date, setDate] = useState<DayKey>(initial.date)
+  const [pickedName, setPickedName] = useState(initial.pickedName)
+  const [custom, setCustom] = useState(initial.custom)
 
   // Definicao de WOD novo
-  const [customName, setCustomName] = useState('')
-  const [customScoring, setCustomScoring] = useState<WodScoring>('amrap')
-  const [customCap, setCustomCap] = useState('')
-  const [movements, setMovements] = useState<DraftMovement[]>(() => [
-    { uid: uid(), name: '', reps: '' },
-  ])
+  const [customName, setCustomName] = useState(initial.customName)
+  const [customScoring, setCustomScoring] = useState<WodScoring>(initial.customScoring)
+  const [customCap, setCustomCap] = useState(initial.customCap)
+  const [movements, setMovements] = useState<DraftMovement[]>(initial.movements)
 
   // Resultado
-  const [rounds, setRounds] = useState('')
-  const [extraReps, setExtraReps] = useState('')
-  const [timeMin, setTimeMin] = useState('')
-  const [timeSec, setTimeSec] = useState('')
-  const [scaled, setScaled] = useState(false)
-  const [rpe, setRpe] = useState('')
-  const [note, setNote] = useState('')
+  const [rounds, setRounds] = useState(initial.rounds)
+  const [extraReps, setExtraReps] = useState(initial.extraReps)
+  const [timeMin, setTimeMin] = useState(initial.timeMin)
+  const [timeSec, setTimeSec] = useState(initial.timeSec)
+  const [scaled, setScaled] = useState(initial.scaled)
+  const [rpe, setRpe] = useState(initial.rpe)
+  const [note, setNote] = useState(initial.note)
+  const [dirty, setDirty] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const markDirty = () => onDirtyChange(true)
+  const markDirty = () => setDirty(true)
+
+  const draft = useMemo<WodDraft>(
+    () => ({
+      workoutId,
+      date,
+      pickedName,
+      custom,
+      customName,
+      customScoring,
+      customCap,
+      movements,
+      rounds,
+      extraReps,
+      timeMin,
+      timeSec,
+      scaled,
+      rpe,
+      note,
+    }),
+    [
+      workoutId,
+      date,
+      pickedName,
+      custom,
+      customName,
+      customScoring,
+      customCap,
+      movements,
+      rounds,
+      extraReps,
+      timeMin,
+      timeSec,
+      scaled,
+      rpe,
+      note,
+    ],
+  )
+
+  // So grava depois da primeira mudanca: abrir e fechar nao cria rascunho.
+  useEffect(() => {
+    if (dirty) saveDraft(draftKey, draft)
+  }, [dirty, saveDraft, draftKey, draft])
 
   /**
    * Catalogo + o que ja esta no banco, sem duplicar.
@@ -219,25 +322,36 @@ function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: Wo
 
   const byRounds = chosen ? scoresByRounds(chosen.scoring) : true
 
+  /*
+    Editar o placar nao pode trazer a definicao atual do WOD junto: enquanto o
+    WOD for o mesmo, vale o reps_per_round copiado no dia do registro.
+  */
+  const saved = editing ? wodResultOf(editing) : null
+  const repsPerRound =
+    saved && !custom && chosen?.name === saved.wods?.name
+      ? saved.reps_per_round
+      : (chosen?.repsPerRound ?? null)
+
   /** Placar em reps — o mesmo numero que a coluna gerada vai calcular. */
   const totalReps =
-    chosen && byRounds && chosen.repsPerRound
-      ? (Number(rounds) || 0) * chosen.repsPerRound + (Number(extraReps) || 0)
+    byRounds && repsPerRound
+      ? (Number(rounds) || 0) * repsPerRound + (Number(extraReps) || 0)
       : null
 
   const durationSec = byRounds
     ? null
     : (Number(timeMin) || 0) * 60 + (Number(timeSec) || 0) || null
 
-  const hasDraft =
-    saving || Boolean(rounds || extraReps || timeMin || timeSec || note.trim() || rpe || customName)
-
+  /*
+    Aviso do navegador so com save em voo. Rascunho nao precisa de aviso: ja
+    esta no aparelho.
+  */
   useEffect(() => {
-    if (!hasDraft) return
+    if (!saving) return
     const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault()
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [hasDraft])
+  }, [saving])
 
   const submit = async () => {
     if (!chosen) {
@@ -273,7 +387,9 @@ function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: Wo
         savedWods,
       )
 
-      await create.mutateAsync({
+      await save.mutateAsync({
+        id: workoutId,
+        editing: Boolean(editing),
         workout_date: date,
         wod_id: wod.id,
         wod_name: wod.name,
@@ -288,7 +404,7 @@ function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: Wo
         extra_reps: byRounds ? Number(extraReps) || 0 : null,
         duration_sec: byRounds ? null : durationSec,
         // Copia do WOD: se a definicao mudar depois, o placar historico nao anda.
-        reps_per_round: byRounds ? chosen.repsPerRound : null,
+        reps_per_round: byRounds ? repsPerRound : null,
         scaled,
         note: note.trim() || null,
       })
@@ -422,7 +538,7 @@ function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: Wo
                 className="self-start"
                 onClick={() => {
                   markDirty()
-                  setMovements((p) => [...p, { uid: uid(), name: '', reps: '' }])
+                  setMovements((p) => [...p, { uid: newId(), name: '', reps: '' }])
                 }}
               >
                 <Plus />
@@ -597,11 +713,28 @@ function WodForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: Wo
         </p>
       )}
 
-      <div className="mt-2 flex justify-end gap-2">
+      <p className="text-[10px] text-text-muted">
+        {hasDraft
+          ? 'Rascunho guardado neste aparelho. Pode fechar e continuar depois.'
+          : 'O que você preencher fica guardado neste aparelho até salvar.'}
+      </p>
+
+      <div className="flex flex-wrap justify-end gap-2">
+        {hasDraft && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="mr-auto"
+            onClick={onDiscard}
+            disabled={saving}
+          >
+            Descartar
+          </Button>
+        )}
         <Button variant="ghost" size="sm" onClick={onCancel} disabled={saving}>
-          Cancelar
+          Fechar
         </Button>
-        <Button variant="solid" size="sm" onClick={submit} disabled={saving || create.isPending}>
+        <Button variant="solid" size="sm" onClick={submit} disabled={saving || save.isPending}>
           {saving ? 'Salvando' : 'Salvar WOD'}
         </Button>
       </div>

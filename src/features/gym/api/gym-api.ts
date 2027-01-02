@@ -13,6 +13,7 @@ import type {
 } from '@/shared/types/database.types'
 import type { DayKey } from '@/shared/lib/date'
 import { showSnack } from '@/shared/components/ui'
+import { newId } from '../store/draft-store'
 
 export type WodResultWithWod = WodResultRow & {
   wods: Pick<WodRow, 'name' | 'scoring' | 'time_cap_min' | 'movements'> | null
@@ -272,23 +273,160 @@ export function useResolveExercises() {
   }
 }
 
+/** As series do treino como estao no banco agora, na ordem. */
+async function fetchSetRefs(workoutId: string) {
+  const { data, error } = await supabase
+    .from('workout_sets')
+    .select('id, exercise_id')
+    .eq('workout_id', workoutId)
+    .order('set_index')
+  if (error) throw error
+  return data ?? []
+}
+
 /**
- * Treino e series entram juntos: um treino sem serie nenhuma nao significa
- * nada aqui. Se a insercao das series falhar, o treino orfao e removido —
- * sem transacao no PostgREST, esse rollback manual e o que evita lixo.
+ * Deixa as series do treino iguais a `sets`.
+ *
+ * Reaproveita as linhas existentes (upsert pelo id) e so depois apaga a sobra.
+ * Apagar tudo e reinserir perderia o treino se a rede caisse no meio; aqui uma
+ * falha em qualquer ponto deixa serie a mais, nunca a menos, e salvar de novo
+ * conserta porque os ids sao relidos do banco a cada tentativa.
  */
-export function useCreateWorkout() {
+async function syncSets(workoutId: string, existingIds: string[], sets: SetInput[]) {
+  const rows = sets.map((s, i) => ({
+    ...s,
+    id: existingIds[i] ?? newId(),
+    user_id: getUserId(),
+    workout_id: workoutId,
+    is_warmup: s.is_warmup ?? false,
+  }))
+  if (rows.length > 0) {
+    const { error } = await supabase.from('workout_sets').upsert(rows)
+    if (error) throw error
+  }
+
+  const leftover = existingIds.slice(sets.length)
+  if (leftover.length > 0) {
+    const { error } = await supabase.from('workout_sets').delete().in('id', leftover)
+    if (error) throw error
+  }
+}
+
+interface PrSourceSet {
+  id: string
+  set_index: number
+  weight_kg: number
+  reps: number
+  e1rm: number
+  workouts: { workout_date: string; created_at: string } | null
+}
+
+/** O PostgREST corta a resposta em 1000 linhas; historico longo vem em paginas. */
+const PAGE = 1000
+
+async function fetchPrSource(exerciseId: string): Promise<PrSourceSet[]> {
+  const out: PrSourceSet[] = []
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from('workout_sets')
+      .select('id, set_index, weight_kg, reps, e1rm, workouts(workout_date, created_at)')
+      .eq('user_id', getUserId())
+      .eq('exercise_id', exerciseId)
+      .eq('is_warmup', false)
+      .order('id')
+      .range(from, from + PAGE - 1)
+    if (error) throw error
+    const page = (data ?? []) as unknown as PrSourceSet[]
+    out.push(...page)
+    if (page.length < PAGE) return out
+  }
+}
+
+/**
+ * Refaz os recordes de um exercicio a partir das series.
+ *
+ * O trigger `detect_pr` so roda em INSERT: corrigir 600 kg para 60 kg deixaria
+ * o recorde falso de pe, e subir a carga numa edicao nao geraria recorde. A
+ * regra e a mesma do trigger (supera o melhor e1RM ate ali), em ordem de data.
+ */
+async function rebuildRecords(exerciseId: string) {
+  const [source, current] = await Promise.all([
+    fetchPrSource(exerciseId),
+    supabase
+      .from('personal_records')
+      .select('*')
+      .eq('user_id', getUserId())
+      .eq('exercise_id', exerciseId),
+  ])
+  if (current.error) throw current.error
+
+  const ordered = source
+    .flatMap((s) => (s.workouts ? [{ ...s, workout: s.workouts }] : []))
+    .sort(
+      (a, b) =>
+        a.workout.workout_date.localeCompare(b.workout.workout_date) ||
+        a.workout.created_at.localeCompare(b.workout.created_at) ||
+        a.set_index - b.set_index,
+    )
+
+  const stale = new Map((current.data ?? []).map((pr) => [pr.id, pr]))
+  const missing = []
+  let best = -1
+  for (const s of ordered) {
+    if (s.e1rm <= best) continue
+    best = s.e1rm
+    const kept = [...stale.values()].find(
+      (pr) =>
+        pr.workout_set_id === s.id &&
+        pr.e1rm === s.e1rm &&
+        pr.weight_kg === s.weight_kg &&
+        pr.reps === s.reps &&
+        pr.achieved_on === s.workout.workout_date,
+    )
+    if (kept) {
+      stale.delete(kept.id)
+      continue
+    }
+    missing.push({
+      user_id: getUserId(),
+      exercise_id: exerciseId,
+      workout_set_id: s.id,
+      achieved_on: s.workout.workout_date,
+      weight_kg: s.weight_kg,
+      reps: s.reps,
+      e1rm: s.e1rm,
+    })
+  }
+
+  if (missing.length > 0) {
+    const { error } = await supabase.from('personal_records').insert(missing)
+    if (error) throw error
+  }
+  if (stale.size > 0) {
+    const { error } = await supabase
+      .from('personal_records')
+      .delete()
+      .in('id', [...stale.keys()])
+    if (error) throw error
+  }
+}
+
+/**
+ * Cria ou edita um treino de academia.
+ *
+ * O id vem de quem chama, e tudo aqui pode ser repetido sem duplicar: o app
+ * pode morrer entre o banco gravar e a resposta chegar, e o rascunho volta
+ * para ser salvo de novo.
+ */
+export function useSaveWorkout() {
   const qc = useQueryClient()
 
   return useMutation({
-    mutationFn: async (input: WorkoutInput) => {
+    mutationFn: async ({ id, editing, ...input }: WorkoutInput & { id: string; editing: boolean }) => {
       const { sets, ...workout } = input
+      const row = { ...workout, id, user_id: getUserId() }
 
-      let { data: created, error } = await supabase
-        .from('workouts')
-        .insert({ ...workout, user_id: getUserId() })
-        .select()
-        .single()
+      let { error } = await supabase.from('workouts').upsert(row)
 
       /*
         Antes da 0003 rodar a coluna `kind` nao existe, e o PostgREST recusa o
@@ -298,37 +436,35 @@ export function useCreateWorkout() {
         que o DEFAULT existir.
       */
       if (error && isMissingColumn(error, 'kind')) {
-        const { kind: _kind, ...withoutKind } = workout
+        const { kind: _kind, ...withoutKind } = row
         void _kind
-        ;({ data: created, error } = await supabase
-          .from('workouts')
-          .insert({ ...withoutKind, user_id: getUserId() })
-          .select()
-          .single())
+        ;({ error } = await supabase.from('workouts').upsert(withoutKind))
       }
-
       if (error) throw error
-      if (!created) throw new Error('Treino não foi criado.')
 
-      if (sets.length > 0) {
-        const { error: setsError } = await supabase.from('workout_sets').insert(
-          sets.map((s) => ({
-            ...s,
-            user_id: getUserId(),
-            workout_id: created.id,
-            is_warmup: s.is_warmup ?? false,
-          })),
+      try {
+        const before = await fetchSetRefs(id)
+        await syncSets(
+          id,
+          before.map((s) => s.id),
+          sets,
         )
-        if (setsError) {
-          await supabase.from('workouts').delete().eq('id', created.id)
-          throw setsError
-        }
-      }
 
-      return created
+        // Treino novo: o trigger do banco ja cuidou dos recordes.
+        if (editing || before.length > 0) {
+          const touched = new Set([...before, ...sets].map((s) => s.exercise_id))
+          await Promise.all([...touched].map(rebuildRecords))
+        }
+      } catch (e) {
+        // Treino novo sem series e lixo. Na edicao nao se apaga nada: o que
+        // esta no banco ja existia antes.
+        if (!editing) await supabase.from('workouts').delete().eq('id', id)
+        throw e
+      }
     },
 
-    onSuccess: () => {
+    // Na falha tambem: uma edicao pode ter gravado parte antes de cair.
+    onSettled: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.workouts })
       void qc.invalidateQueries({ queryKey: queryKeys.habitLogs })
       void qc.invalidateQueries({ queryKey: queryKeys.personalRecords })

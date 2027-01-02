@@ -19,41 +19,21 @@ import {
   groupSets,
   personalRecordsQuery,
   setsOf,
-  useCreateWorkout,
   useResolveExercises,
+  useSaveWorkout,
   workoutsQuery,
   type SetInput,
+  type WorkoutWithSets,
 } from '../api/gym-api'
+import {
+  newId,
+  useDraftKey,
+  useDraftStore,
+  type DraftEntry,
+  type DraftSet,
+  type WorkoutDraft,
+} from '../store/draft-store'
 import { ExerciseCombobox, type ExerciseOption } from './ExerciseCombobox'
-
-/** Uma serie individual, no modo detalhado. */
-interface DraftSet {
-  uid: string
-  weight: string
-  reps: string
-}
-
-/**
- * Um exercicio do treino.
- *
- * O modo padrao e o bloco: "4 series x 10 reps x 60 kg" num campo so. E como o
- * treino e realmente pensado — a versao antiga pedia uma linha por serie, entao
- * quatro series iguais custavam quatro linhas identicas.
- *
- * `detailed` abre as series individuais, para piramide e drop set. O banco nao
- * muda: os dois modos gravam uma linha por serie em workout_sets, que ja era o
- * modelo. Muda so a autoria.
- */
-interface DraftEntry {
-  uid: string
-  exerciseName: string
-  setCount: string
-  reps: string
-  weight: string
-  isWarmup: boolean
-  detailed: boolean
-  sets: DraftSet[]
-}
 
 const SPLITS = [
   { value: '', label: 'Sem split' },
@@ -66,11 +46,8 @@ const SPLITS = [
   { value: 'Outro', label: 'Outro' },
 ]
 
-let uidCounter = 0
-const uid = () => `d${++uidCounter}`
-
 const newEntry = (): DraftEntry => ({
-  uid: uid(),
+  uid: newId(),
   exerciseName: '',
   setCount: '3',
   reps: '',
@@ -81,6 +58,59 @@ const newEntry = (): DraftEntry => ({
 })
 
 const num = (v: string) => Number(v.replace(',', '.'))
+
+const newDraft = (): WorkoutDraft => ({
+  workoutId: newId(),
+  date: todayKey(),
+  split: '',
+  duration: '',
+  rpe: '',
+  note: '',
+  entries: [newEntry()],
+})
+
+/** Treino gravado de volta ao formato do formulario. */
+function draftFromWorkout(w: WorkoutWithSets, nameById: Map<string, string>): WorkoutDraft {
+  const entries: DraftEntry[] = []
+  let lastExercise: string | null = null
+
+  for (const g of groupSets(setsOf(w))) {
+    const sets = Array.from({ length: g.count }, () => ({
+      uid: newId(),
+      weight: String(g.weight_kg),
+      reps: String(g.reps),
+    }))
+    const last = entries[entries.length - 1]
+    // Mesmo exercicio em sequencia com carga diferente = piramide: um item so,
+    // aberto em series.
+    if (last && lastExercise === g.exercise_id && last.isWarmup === g.is_warmup) {
+      last.sets.push(...sets)
+      last.detailed = true
+      continue
+    }
+    lastExercise = g.exercise_id
+    entries.push({
+      uid: newId(),
+      exerciseName: nameById.get(g.exercise_id) ?? '',
+      setCount: String(g.count),
+      reps: String(g.reps),
+      weight: String(g.weight_kg),
+      isWarmup: g.is_warmup,
+      detailed: false,
+      sets,
+    })
+  }
+
+  return {
+    workoutId: w.id,
+    date: w.workout_date,
+    split: w.split ?? '',
+    duration: w.duration_min ? String(w.duration_min) : '',
+    rpe: w.rpe ? String(w.rpe) : '',
+    note: w.note ?? '',
+    entries: entries.length > 0 ? entries : [newEntry()],
+  }
+}
 
 /** As series que o bloco gera, resolvidas nos dois modos. */
 function resolveSets(entry: DraftEntry): { weight: number; reps: number }[] {
@@ -100,39 +130,37 @@ function resolveSets(entry: DraftEntry): { weight: number; reps: number }[] {
 export function WorkoutFormModal({
   open,
   onOpenChange,
+  editing = null,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** Treino a editar. Sem ele, o modal registra um novo. */
+  editing?: WorkoutWithSets | null
 }) {
-  const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [confirmExit, setConfirmExit] = useState(false)
-
-  const blocked = dirty || saving
+  const [confirm, setConfirm] = useState<'exit' | 'discard' | null>(null)
+  const clearDraft = useDraftStore((s) => s.clear)
+  const draftKey = useDraftKey()(editing?.id)
 
   /**
-   * Avisa em vez de fechar quando ha rascunho ou save em andamento.
-   * Cobre X, ESC e clique no backdrop — os tres passam por aqui.
+   * So o save em andamento segura o fechamento. Fechar com o formulario
+   * preenchido nao perde nada: o rascunho fica guardado e volta na proxima
+   * abertura.
    */
   const interceptClose = () => {
-    if (!blocked) return true
-    setConfirmExit(true)
+    if (!saving) return true
+    setConfirm('exit')
     return false
   }
 
   const close = () => {
-    setDirty(false)
     setSaving(false)
     onOpenChange(false)
   }
 
-  /*
-    "Cancelar" tambem passa pelo aviso. Ele fica encostado em "Salvar treino":
-    errar o alvo por 40px nao pode custar o treino inteiro — que e justamente
-    o acidente que o guard existe para evitar.
-  */
-  const requestClose = () => {
-    if (interceptClose()) close()
+  const discard = () => {
+    clearDraft(draftKey)
+    close()
   }
 
   return (
@@ -143,18 +171,21 @@ export function WorkoutFormModal({
         interceptClose={interceptClose}
         busy={saving}
         busyLabel="Salvando treino"
-        title="Registrar treino"
+        title={editing ? 'Editar treino' : 'Registrar treino'}
         description="Séries, repetições e carga por exercício. O hábito 'Treino' do dia marca sozinho."
         className="md:max-w-2xl"
         footer={null}
       >
-        {/* Form montado so enquanto aberto: o estado nasce limpo a cada abertura,
-            sem useEffect resetando campos (que causa render em cascata). */}
+        {/* Form montado so enquanto aberto: o estado nasce do rascunho (ou limpo) a
+            cada abertura, sem useEffect resetando campos. */}
         {open && (
           <WorkoutForm
-            onDone={close}
-            onCancel={requestClose}
-            onDirtyChange={setDirty}
+            key={draftKey}
+            draftKey={draftKey}
+            editing={editing}
+            onDone={discard}
+            onCancel={close}
+            onDiscard={() => setConfirm('discard')}
             onSavingChange={setSaving}
             saving={saving}
           />
@@ -162,35 +193,55 @@ export function WorkoutFormModal({
       </Modal>
 
       <ConfirmDialog
-        open={confirmExit}
-        onOpenChange={setConfirmExit}
-        title={saving ? 'Sair durante o salvamento?' : 'Sair sem salvar?'}
-        description={
-          saving
-            ? 'O treino ainda está sendo gravado. Se sair agora, ele pode não ser salvo por inteiro.'
-            : 'O treino que você montou será perdido. Nada foi gravado ainda.'
-        }
+        open={confirm === 'exit'}
+        onOpenChange={(next) => !next && setConfirm(null)}
+        title="Sair durante o salvamento?"
+        description="O treino ainda está sendo gravado. Se algo falhar, o rascunho continua guardado neste aparelho."
         confirmLabel="Sair mesmo assim"
         cancelLabel="Continuar aqui"
         onConfirm={close}
+      />
+
+      <ConfirmDialog
+        open={confirm === 'discard'}
+        onOpenChange={(next) => !next && setConfirm(null)}
+        title="Descartar rascunho?"
+        description={
+          editing
+            ? 'As mudanças não salvas serão perdidas. O registro volta ao que estava gravado.'
+            : 'O treino que você montou será perdido. Nada foi gravado ainda.'
+        }
+        confirmLabel="Descartar"
+        cancelLabel="Continuar aqui"
+        onConfirm={discard}
       />
     </>
   )
 }
 
 interface WorkoutFormProps {
+  draftKey: string
+  editing: WorkoutWithSets | null
+  /** Salvou: apaga o rascunho e fecha. */
   onDone: () => void
-  /** Cancelar passa pelo aviso; onDone fecha direto (usado no sucesso). */
   onCancel: () => void
-  onDirtyChange: (dirty: boolean) => void
+  onDiscard: () => void
   onSavingChange: (saving: boolean) => void
   saving: boolean
 }
 
-function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }: WorkoutFormProps) {
+function WorkoutForm({
+  draftKey,
+  editing,
+  onDone,
+  onCancel,
+  onDiscard,
+  onSavingChange,
+  saving,
+}: WorkoutFormProps) {
   const { data: exercises = [] } = useQuery(exercisesQuery())
   const { data: prs = [] } = useQuery(personalRecordsQuery())
-  const create = useCreateWorkout()
+  const save = useSaveWorkout()
   const resolveExercises = useResolveExercises()
   const { playRecord } = useSound()
 
@@ -200,12 +251,24 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
   const from = useMemo(() => shiftDay(to, -180), [to])
   const { data: recentWorkouts = [] } = useQuery(workoutsQuery(from, to))
 
-  const [date, setDate] = useState<DayKey>(todayKey())
-  const [split, setSplit] = useState('')
-  const [duration, setDuration] = useState('')
-  const [rpe, setRpe] = useState('')
-  const [note, setNote] = useState('')
-  const [entries, setEntries] = useState<DraftEntry[]>(() => [newEntry()])
+  const hasDraft = useDraftStore((s) => draftKey in s.gym)
+  const saveDraft = useDraftStore((s) => s.saveGym)
+
+  const [initial] = useState<WorkoutDraft>(
+    () =>
+      useDraftStore.getState().gym[draftKey] ??
+      (editing
+        ? draftFromWorkout(editing, new Map(exercises.map((ex) => [ex.id, ex.name])))
+        : newDraft()),
+  )
+  const { workoutId } = initial
+  const [date, setDate] = useState<DayKey>(initial.date)
+  const [split, setSplit] = useState(initial.split)
+  const [duration, setDuration] = useState(initial.duration)
+  const [rpe, setRpe] = useState(initial.rpe)
+  const [note, setNote] = useState(initial.note)
+  const [entries, setEntries] = useState<DraftEntry[]>(initial.entries)
+  const [dirty, setDirty] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const exerciseByName = useMemo(() => {
@@ -259,7 +322,13 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
   const patch = (entryUid: string, next: Partial<DraftEntry>) =>
     setEntries((prev) => prev.map((e) => (e.uid === entryUid ? { ...e, ...next } : e)))
 
-  const markDirty = () => onDirtyChange(true)
+  const markDirty = () => setDirty(true)
+
+  // So grava depois da primeira mudanca: abrir e fechar nao cria rascunho.
+  useEffect(() => {
+    if (!dirty) return
+    saveDraft(draftKey, { workoutId, date, split, duration, rpe, note, entries })
+  }, [dirty, saveDraft, draftKey, workoutId, date, split, duration, rpe, note, entries])
 
   const onExercisePicked = (entryUid: string, name: string) => {
     markDirty()
@@ -291,7 +360,7 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
     patch(entry.uid, {
       detailed: true,
       sets: Array.from({ length: count }, () => ({
-        uid: uid(),
+        uid: newId(),
         weight: entry.weight,
         reps: entry.reps,
       })),
@@ -310,20 +379,15 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
   }
 
   /*
-    Aviso do navegador enquanto ha rascunho ou save em voo. O interceptClose
-    cobre fechar o modal; isto cobre fechar a aba, que o React nao ve.
+    Aviso do navegador so com save em voo. Rascunho nao precisa de aviso: ja
+    esta no aparelho.
   */
-  const hasDraft =
-    saving ||
-    entries.some((e) => e.exerciseName.trim() || e.weight || e.reps) ||
-    Boolean(note.trim() || duration || rpe)
-
   useEffect(() => {
-    if (!hasDraft) return
+    if (!saving) return
     const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault()
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [hasDraft])
+  }, [saving])
 
   const submit = async () => {
     const valid = entries
@@ -366,7 +430,9 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
         return e1rm(s.weight_kg, s.reps) > best
       })
 
-      await create.mutateAsync({
+      await save.mutateAsync({
+        id: workoutId,
+        editing: Boolean(editing),
         workout_date: date,
         kind: 'gym',
         split: split || null,
@@ -553,7 +619,7 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
                         patch(entry.uid, {
                           sets: [
                             ...entry.sets,
-                            { uid: uid(), weight: last?.weight ?? '', reps: last?.reps ?? '' },
+                            { uid: newId(), weight: last?.weight ?? '', reps: last?.reps ?? '' },
                           ],
                         })
                       }}
@@ -676,11 +742,28 @@ function WorkoutForm({ onDone, onCancel, onDirtyChange, onSavingChange, saving }
         }}
       />
 
-      <div className="mt-2 flex justify-end gap-2">
+      <p className="text-[10px] text-text-muted">
+        {hasDraft
+          ? 'Rascunho guardado neste aparelho. Pode fechar e continuar depois.'
+          : 'O que você preencher fica guardado neste aparelho até salvar.'}
+      </p>
+
+      <div className="flex flex-wrap justify-end gap-2">
+        {hasDraft && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="mr-auto"
+            onClick={onDiscard}
+            disabled={saving}
+          >
+            Descartar
+          </Button>
+        )}
         <Button variant="ghost" size="sm" onClick={onCancel} disabled={saving}>
-          Cancelar
+          Fechar
         </Button>
-        <Button variant="solid" size="sm" onClick={submit} disabled={saving || create.isPending}>
+        <Button variant="solid" size="sm" onClick={submit} disabled={saving || save.isPending}>
           {saving ? 'Salvando' : 'Salvar treino'}
         </Button>
       </div>

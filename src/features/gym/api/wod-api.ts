@@ -88,6 +88,9 @@ export function useResolveWod() {
 }
 
 export interface WodWorkoutInput {
+  /** Id do workout, decidido por quem chama: salvar de novo nao duplica. */
+  id: string
+  editing: boolean
   workout_date: DayKey
   wod_id: string
   /** Vai para workouts.split — e o que a lista de sessoes mostra como titulo. */
@@ -103,22 +106,23 @@ export interface WodWorkoutInput {
 }
 
 /**
- * Grava o WOD como um `workouts` de kind='wod' mais a linha de resultado.
+ * Cria ou edita um WOD: grava como um `workouts` de kind='wod' mais a linha de resultado.
  *
  * Passa por `workouts` de proposito: e o que faz o trigger do banco marcar o
  * habito 'Treino' do dia sem entrada dupla, exatamente como ja acontece com
- * musculacao. Se a segunda insercao falhar, o workout orfao e removido — sem
- * transacao no PostgREST, esse rollback manual e o que evita lixo, mesma
- * estrategia do useCreateWorkout.
+ * musculacao. Se a segunda escrita falhar num WOD novo, o workout orfao e
+ * removido — sem transacao no PostgREST, esse rollback manual e o que evita
+ * lixo, mesma estrategia do useSaveWorkout.
  */
-export function useCreateWodWorkout() {
+export function useSaveWodWorkout() {
   const qc = useQueryClient()
 
   return useMutation({
     mutationFn: async (input: WodWorkoutInput) => {
-      const { data: created, error } = await supabase
+      const { error } = await supabase
         .from('workouts')
-        .insert({
+        .upsert({
+          id: input.id,
           user_id: getUserId(),
           workout_date: input.workout_date,
           kind: 'wod',
@@ -127,35 +131,34 @@ export function useCreateWodWorkout() {
           rpe: input.rpe,
           note: input.note,
         })
-        .select()
-        .single()
       if (error) throw withMigrationHint(error)
 
-      const { error: resultError } = await supabase.from('wod_results').insert({
-        user_id: getUserId(),
-        workout_id: created.id,
-        wod_id: input.wod_id,
-        rounds: input.rounds,
-        extra_reps: input.extra_reps,
-        duration_sec: input.duration_sec,
-        reps_per_round: input.reps_per_round,
-        scaled: input.scaled,
-        note: null,
-      })
+      const { error: resultError } = await supabase.from('wod_results').upsert(
+        {
+          user_id: getUserId(),
+          workout_id: input.id,
+          wod_id: input.wod_id,
+          rounds: input.rounds,
+          extra_reps: input.extra_reps,
+          duration_sec: input.duration_sec,
+          reps_per_round: input.reps_per_round,
+          scaled: input.scaled,
+          note: null,
+        },
+        { onConflict: 'workout_id' },
+      )
       if (resultError) {
-        await supabase.from('workouts').delete().eq('id', created.id)
+        if (!input.editing) await supabase.from('workouts').delete().eq('id', input.id)
         throw withMigrationHint(resultError)
       }
-
-      return created
     },
 
-    onSuccess: () => {
+    onSettled: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.workouts })
       void qc.invalidateQueries({ queryKey: queryKeys.habitLogs })
       void qc.invalidateQueries({ queryKey: queryKeys.wods })
-      showSnack('WOD registrado')
     },
+    onSuccess: (_, input) => showSnack(input.editing ? 'WOD atualizado' : 'WOD registrado'),
     onError: (e: Error) => showSnack(e.message, 'fail'),
   })
 }
