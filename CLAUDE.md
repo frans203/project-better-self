@@ -141,6 +141,10 @@ server/        NestJS 12 (ESM). core/ (config, envelope, erro) · auth/ (guard J
   `wodResultOf()` do gym-api em vez de tocar nos campos direto.
 - `wod_results.total_reps`: **coluna gerada** (rounds x reps_per_round + extra_reps). `reps_per_round`
   e copiado do WOD no registro: editar a definicao depois nao reescreve o placar historico.
+- **Rascunho de treino/WOD** vive em `features/gym/store/draft-store.ts` (localStorage, chave usuario + treino),
+  gravado a cada mudanca. O id do `workouts` nasce no rascunho: salvar e upsert, repetir nao duplica.
+- **Editar treino nunca apaga tudo e reinsere**: upsert das series por id, depois remove a sobra. Como o
+  `detect_pr` so roda em INSERT, a edicao refaz os recordes no client (`rebuildRecords` no gym-api).
 - Nivel (`shared/lib/rank.ts`) e 100% derivado de habit_logs + runs + workout_sets + wod_results. Nada persistido,
   entao nao ha migracao nem linha antiga sem valor. So o `celebrated` do ui-store (localStorage)
   guarda quais requisitos ja renderam confete.

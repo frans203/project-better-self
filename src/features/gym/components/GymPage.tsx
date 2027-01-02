@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { ChevronRight, Dumbbell, Plus, Trash2, Trophy } from 'lucide-react'
+import { ChevronRight, Dumbbell, Pencil, Plus, Trash2, Trophy } from 'lucide-react'
 import { PageHeader } from '@/shared/components/layout/PageHeader'
 import {
   Badge,
@@ -29,8 +29,12 @@ import {
   type WorkoutWithSets,
 } from '../api/gym-api'
 import { formatWodScore } from '../api/wod-api'
+import { useDraftKey, useDraftStore } from '../store/draft-store'
 import { WorkoutFormModal } from './WorkoutFormModal'
 import { WodFormModal } from './WodFormModal'
+
+/** Data apagada no formulario chega vazia, e format() estoura com ela. */
+const draftDay = (date: string) => (date ? fmtDayShort(date) : 'Sem data')
 
 type Tab = 'sessions' | 'exercises' | 'records'
 
@@ -39,14 +43,33 @@ export function GymPage() {
   const from = useMemo(() => shiftDay(to, -364), [to])
 
   const { data: workouts = [], isPending, isError, error } = useQuery(workoutsQuery(from, to))
-  const { data: exercises = [] } = useQuery(exercisesQuery())
+  const { data: exercises = [], isSuccess: exercisesReady } = useQuery(exercisesQuery())
   const { data: prs = [] } = useQuery(personalRecordsQuery())
 
   const [tab, setTab] = useState<Tab>('sessions')
   const [formOpen, setFormOpen] = useState(false)
   const [wodOpen, setWodOpen] = useState(false)
+  // Separado do `open`: se zerasse junto, o titulo trocaria durante a animacao
+  // de fechamento.
+  const [editing, setEditing] = useState<WorkoutWithSets | null>(null)
   const [deleting, setDeleting] = useState<WorkoutWithSets | null>(null)
   const remove = useDeleteWorkout()
+
+  const draftKey = useDraftKey()
+  const gymDrafts = useDraftStore((s) => s.gym)
+  const wodDrafts = useDraftStore((s) => s.wod)
+  const clearDraft = useDraftStore((s) => s.clear)
+  const openGymDraft = gymDrafts[draftKey()]
+  const openWodDraft = wodDrafts[draftKey()]
+
+  const openGym = (w: WorkoutWithSets | null) => {
+    setEditing(w)
+    setFormOpen(true)
+  }
+  const openWod = (w: WorkoutWithSets | null) => {
+    setEditing(w)
+    setWodOpen(true)
+  }
 
   const week = weekRange()
   const weekCount = workouts.filter(
@@ -82,17 +105,41 @@ export function GymPage() {
         subtitle={`${weekCount} treinos nesta semana`}
         action={
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" onClick={() => setWodOpen(true)}>
+            <Button variant="outline" size="sm" onClick={() => openWod(null)}>
               <Plus />
               WOD
             </Button>
-            <Button variant="solid" size="sm" onClick={() => setFormOpen(true)}>
+            <Button variant="solid" size="sm" onClick={() => openGym(null)}>
               <Plus />
               Treino
             </Button>
           </div>
         }
       />
+
+      {/* Fora do carregamento de proposito: sem rede, o rascunho ainda abre. */}
+      {(openGymDraft || openWodDraft) && (
+        <div className="mb-6 flex flex-col gap-2">
+          {openGymDraft && (
+            <DraftCard
+              title="Treino em andamento"
+              detail={`${draftDay(openGymDraft.date)} · ${
+                openGymDraft.entries.filter((e) => e.exerciseName.trim()).length
+              } exercícios`}
+              onResume={() => openGym(null)}
+            />
+          )}
+          {openWodDraft && (
+            <DraftCard
+              title="WOD em andamento"
+              detail={`${draftDay(openWodDraft.date)} · ${
+                openWodDraft.custom ? openWodDraft.customName || 'WOD novo' : openWodDraft.pickedName
+              }`}
+              onResume={() => openWod(null)}
+            />
+          )}
+        </div>
+      )}
 
       {isError ? (
         <ErrorState error={error} />
@@ -130,7 +177,7 @@ export function GymPage() {
                 title="Nenhum treino"
                 description="Registre o primeiro. Carga e reps de cada série viram o gráfico de progressão."
                 action={
-                  <Button variant="outline" size="sm" onClick={() => setFormOpen(true)}>
+                  <Button variant="outline" size="sm" onClick={() => openGym(null)}>
                     <Plus />
                     Registrar treino
                   </Button>
@@ -157,6 +204,9 @@ export function GymPage() {
                           )}
                           {wod?.scaled && <Badge tone="warn">Adaptado</Badge>}
                           {w.rpe && <Badge>RPE {w.rpe}</Badge>}
+                          {(isGym ? gymDrafts : wodDrafts)[draftKey(w.id)] && (
+                            <Badge tone="warn">Edição não salva</Badge>
+                          )}
                         </div>
                         {/*
                           Resumo por tipo: um WOD nao tem serie nem volume, e
@@ -181,6 +231,15 @@ export function GymPage() {
                           <p className="mt-1.5 line-clamp-2 text-[11px] text-text-muted">{w.note}</p>
                         )}
                       </div>
+                      <button
+                        onClick={() => (isGym ? openGym(w) : openWod(w))}
+                        // O formulario monta os nomes a partir da lista de exercicios.
+                        disabled={isGym && !exercisesReady}
+                        aria-label="Editar treino"
+                        className="shrink-0 cursor-pointer p-2 text-text-muted transition-colors hover:text-white disabled:cursor-default disabled:opacity-40"
+                      >
+                        <Pencil className="size-4" />
+                      </button>
                       <button
                         onClick={() => setDeleting(w)}
                         aria-label="Remover treino"
@@ -263,8 +322,8 @@ export function GymPage() {
         </div>
       )}
 
-      <WorkoutFormModal open={formOpen} onOpenChange={setFormOpen} />
-      <WodFormModal open={wodOpen} onOpenChange={setWodOpen} />
+      <WorkoutFormModal open={formOpen} onOpenChange={setFormOpen} editing={editing} />
+      <WodFormModal open={wodOpen} onOpenChange={setWodOpen} editing={editing} />
 
       <ConfirmDialog
         open={Boolean(deleting)}
@@ -272,8 +331,34 @@ export function GymPage() {
         title="Remover treino"
         description="As séries vão junto. Recordes conquistados nesse treino também saem."
         confirmLabel="Remover"
-        onConfirm={() => deleting && remove.mutate(deleting.id)}
+        onConfirm={() => {
+          if (!deleting) return
+          const { id } = deleting
+          remove.mutate(id, { onSuccess: () => clearDraft(draftKey(id)) })
+        }}
       />
+    </div>
+  )
+}
+
+function DraftCard({
+  title,
+  detail,
+  onResume,
+}: {
+  title: string
+  detail: string
+  onResume: () => void
+}) {
+  return (
+    <div className="entry-card flex items-center gap-4 p-4">
+      <div className="min-w-0 flex-1">
+        <p className="font-display text-sm text-white">{title}</p>
+        <p className="mt-1 truncate text-[11px] text-text-secondary">{detail} · não salvo</p>
+      </div>
+      <Button variant="outline" size="sm" onClick={onResume}>
+        Retomar
+      </Button>
     </div>
   )
 }
